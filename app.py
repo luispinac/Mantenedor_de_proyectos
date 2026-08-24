@@ -1,6 +1,7 @@
 import streamlit as st
 import pandas as pd
 from procesamiento_snow import ejecutar_procesamiento_snow
+from pathlib import Path
 
 from db import (
     STATUS_OPTIONS,
@@ -33,6 +34,9 @@ st.set_page_config(
     layout="wide",
 )
 
+BASE_DIR = Path(__file__).parent
+SNOW_EXCEL_PATH = BASE_DIR / "datos_servicenow_procesado.xlsx"
+
 
 def safe_index(options, value):
     if value in options:
@@ -63,6 +67,96 @@ def to_float_or_none(value):
     except ValueError:
         return None
 
+def add_servicenow_columns(projects_df):
+    df = projects_df.copy()
+
+    # Asegurar que no vengan columnas previas duplicadas
+    cols_to_drop = [
+        "existe_en_servicenow",
+        "monto_snow",
+        "tipo_proyecto_snow",
+        "budget_allocation_type_snow",
+        "approval_snow",
+        "monto_snow_snow_excel",
+        "tipo_proyecto_snow_snow_excel",
+        "budget_allocation_type_snow_excel",
+        "approval_snow_excel",
+    ]
+
+    df = df.drop(
+        columns=[col for col in cols_to_drop if col in df.columns],
+        errors="ignore",
+    )
+
+    if not SNOW_EXCEL_PATH.exists():
+        df["existe_en_servicenow"] = 0
+        df["monto_snow"] = None
+        df["tipo_proyecto_snow"] = None
+        df["budget_allocation_type_snow"] = None
+        df["approval_snow"] = None
+        return df
+
+    snow_df = pd.read_excel(SNOW_EXCEL_PATH)
+
+    required_cols = [
+        "Code",
+        "Capital Expenditure Amount (USD)",
+        "Project Type",
+        "Budget Allocation Type",
+        "Approval",
+    ]
+
+    for col in required_cols:
+        if col not in snow_df.columns:
+            df["existe_en_servicenow"] = 0
+            df["monto_snow"] = None
+            df["tipo_proyecto_snow"] = None
+            df["budget_allocation_type_snow"] = None
+            df["approval_snow"] = None
+            return df
+
+    snow_df = snow_df[
+        snow_df["Code"].notna()
+        & (snow_df["Code"].astype(str).str.strip() != "")
+    ].copy()
+
+    snow_df["Code"] = snow_df["Code"].astype(str).str.strip()
+
+    snow_df = (
+        snow_df
+        .sort_values("Code")
+        .drop_duplicates(subset=["Code"], keep="first")
+    )
+
+    snow_df = snow_df[
+        [
+            "Code",
+            "Capital Expenditure Amount (USD)",
+            "Project Type",
+            "Budget Allocation Type",
+            "Approval",
+        ]
+    ].rename(
+        columns={
+            "Code": "proyecto",
+            "Capital Expenditure Amount (USD)": "monto_snow",
+            "Project Type": "tipo_proyecto_snow",
+            "Budget Allocation Type": "budget_allocation_type_snow",
+            "Approval": "approval_snow",
+        }
+    )
+
+    df["proyecto"] = df["proyecto"].astype(str).str.strip()
+
+    df = df.merge(
+        snow_df,
+        on="proyecto",
+        how="left",
+    )
+
+    df["existe_en_servicenow"] = df["monto_snow"].notna().astype(int)
+
+    return df
 
 def project_form(defaults=None, mode="edit", key_prefix="form"):
     defaults = defaults or {}
@@ -223,7 +317,119 @@ menu = st.sidebar.radio(
 
 if menu == "Dashboard":
     st.subheader("Dashboard")
-    st.info("Espacio reservado para futuros indicadores, gráficos y reportes operativos.")
+
+    st.markdown("### Alertas de consistencia")
+
+    try:
+        dashboard_df = get_projects()
+        dashboard_df = add_servicenow_columns(dashboard_df)
+    except Exception as e:
+        st.error(f"No se pudieron cargar los datos del dashboard: {e}")
+        st.stop()
+
+    required_cols = [
+        "budget_allocation_type_snow",
+        "in_year_budget",
+    ]
+
+    missing_cols = [
+        col for col in required_cols
+        if col not in dashboard_df.columns
+    ]
+
+    if missing_cols:
+        st.warning(
+            "No se puede calcular la alerta porque faltan columnas: "
+            + ", ".join(missing_cols)
+        )
+        st.stop()
+
+    alerta_budgeted_sin_budget = dashboard_df[
+        (
+            dashboard_df["budget_allocation_type_snow"]
+            .fillna("")
+            .astype(str)
+            .str.strip()
+            .str.lower()
+            == "budgeted"
+        )
+        &
+        (
+            dashboard_df["in_year_budget"]
+            .fillna(0)
+            .astype(int)
+            != 1
+        )
+    ].copy()
+
+    col_alerta_1, col_alerta_2, col_alerta_3 = st.columns(3)
+
+    with col_alerta_1:
+        st.metric(
+            "Budgeted en SNOW sin budget BD",
+            len(alerta_budgeted_sin_budget),
+        )
+
+    with col_alerta_2:
+        monto_snow_total = 0
+
+        if "monto_snow" in alerta_budgeted_sin_budget.columns:
+            monto_snow_total = pd.to_numeric(
+                alerta_budgeted_sin_budget["monto_snow"],
+                errors="coerce",
+            ).fillna(0).sum()
+
+        st.metric(
+            "Monto SNOW observado",
+            f"{monto_snow_total:,.0f}",
+        )
+
+    with col_alerta_3:
+        st.metric(
+            "Total proyectos revisados",
+            len(dashboard_df),
+        )
+
+    st.markdown("#### Alerta 1: proyectos Budgeted en ServiceNow sin in-year budget")
+
+    st.info(
+        "Esta alerta muestra proyectos que en ServiceNow vienen clasificados como "
+        "'Budgeted', pero en dbo.projects tienen in_year_budget distinto de 1. "
+        "Esto sugiere una posible mala clasificación por parte del usuario o una diferencia "
+        "entre ServiceNow y la tabla budget."
+    )
+
+    if alerta_budgeted_sin_budget.empty:
+        st.success("No se encontraron proyectos con esta inconsistencia.")
+    else:
+        columnas_alerta = [
+            "proyecto",
+            "sap",
+            "nombre_proyecto",
+            "activo",
+            "categoria",
+            "status_actual",
+            "etapa_actual",
+            "in_year_budget",
+            "budget_2026",
+            "existe_en_servicenow",
+            "budget_allocation_type_snow",
+            "approval_snow",
+            "monto_snow",
+            "tipo_proyecto_snow",
+        ]
+
+        columnas_alerta = [
+            col for col in columnas_alerta
+            if col in alerta_budgeted_sin_budget.columns
+        ]
+
+        st.dataframe(
+            alerta_budgeted_sin_budget[columnas_alerta],
+            use_container_width=True,
+            hide_index=True,
+        )
+
     st.stop()
 
 if menu == "ServiceNow":
@@ -241,7 +447,9 @@ if menu == "ServiceNow":
     ):
         try:
             with st.spinner("Consultando ServiceNow y procesando datos..."):
-                df_snow, df_autog, output_path = ejecutar_procesamiento_snow()
+                df_snow, df_autog, output_path = ejecutar_procesamiento_snow(
+                    output_path=str(SNOW_EXCEL_PATH)
+                )
 
             st.success(f"ServiceNow procesado correctamente. Archivo generado: {output_path}")
 
@@ -276,6 +484,7 @@ st.subheader("Gestión de proyectos")
 
 try:
     projects_df = get_projects()
+    projects_df = add_servicenow_columns(projects_df)
 except Exception as e:
     st.error(f"No se pudo conectar a la base de datos: {e}")
     st.stop()
@@ -361,8 +570,10 @@ else:
     else:
         filtered_projects_df["tiene_estimado_activo"] = False
 
+
     col_search, col_activo, col_categoria, col_status = st.columns([2.5, 1, 1, 1])
     col_etapa, col_ultimo_estimado, col_in_year_budget, col_tiene_estimado = st.columns([1, 1, 1, 1])
+    col_snow_existe, col_snow_tipo, col_snow_budget_type, col_snow_approval = st.columns([1, 1, 1, 1])
 
     with col_search:
         search_text = st.text_input(
@@ -451,6 +662,67 @@ else:
             ["Todos", "Sí", "No"],
             key="filtro_tiene_estimado_activo",
         )
+    
+    with col_snow_existe:
+        filtro_existe_servicenow = st.selectbox(
+            "Existe en ServiceNow",
+            ["Todos", "Sí", "No"],
+            key="filtro_existe_servicenow",
+        )
+
+    with col_snow_tipo:
+        if "tipo_proyecto_snow" in filtered_projects_df.columns:
+            tipos_snow_filtro = ["Todos"] + sorted(
+                filtered_projects_df["tipo_proyecto_snow"]
+                .dropna()
+                .astype(str)
+                .unique()
+                .tolist()
+            )
+        else:
+            tipos_snow_filtro = ["Todos"]
+
+        filtro_tipo_proyecto_snow = st.selectbox(
+            "Tipo proyecto SNOW",
+            tipos_snow_filtro,
+            key="filtro_tipo_proyecto_snow",
+        )
+
+    with col_snow_budget_type:
+        if "budget_allocation_type_snow" in filtered_projects_df.columns:
+            budget_type_snow_filtro = ["Todos"] + sorted(
+                filtered_projects_df["budget_allocation_type_snow"]
+                .dropna()
+                .astype(str)
+                .unique()
+                .tolist()
+            )
+        else:
+            budget_type_snow_filtro = ["Todos"]
+
+        filtro_budget_allocation_type_snow = st.selectbox(
+            "Budget allocation SNOW",
+            budget_type_snow_filtro,
+            key="filtro_budget_allocation_type_snow",
+        )
+
+    with col_snow_approval:
+        if "approval_snow" in filtered_projects_df.columns:
+            approval_snow_filtro = ["Todos"] + sorted(
+                filtered_projects_df["approval_snow"]
+                .dropna()
+                .astype(str)
+                .unique()
+                .tolist()
+            )
+        else:
+            approval_snow_filtro = ["Todos"]
+
+        filtro_approval_snow = st.selectbox(
+            "Approval SNOW",
+            approval_snow_filtro,
+            key="filtro_approval_snow",
+        )
 
     if search_text.strip():
         search = search_text.strip().lower()
@@ -514,6 +786,40 @@ else:
         filtered_projects_df = filtered_projects_df[
             filtered_projects_df["tiene_estimado_activo"] == valor
         ]
+    
+    if filtro_existe_servicenow != "Todos":
+        valor = 1 if filtro_existe_servicenow == "Sí" else 0
+
+        if "existe_en_servicenow" in filtered_projects_df.columns:
+            filtered_projects_df = filtered_projects_df[
+                filtered_projects_df["existe_en_servicenow"]
+                .fillna(0)
+                .astype(int) == valor
+            ]
+
+    if filtro_tipo_proyecto_snow != "Todos":
+        if "tipo_proyecto_snow" in filtered_projects_df.columns:
+            filtered_projects_df = filtered_projects_df[
+                filtered_projects_df["tipo_proyecto_snow"]
+                .fillna("")
+                .astype(str) == filtro_tipo_proyecto_snow
+            ]
+
+    if filtro_budget_allocation_type_snow != "Todos":
+        if "budget_allocation_type_snow" in filtered_projects_df.columns:
+            filtered_projects_df = filtered_projects_df[
+                filtered_projects_df["budget_allocation_type_snow"]
+                .fillna("")
+                .astype(str) == filtro_budget_allocation_type_snow
+            ]
+
+    if filtro_approval_snow != "Todos":
+        if "approval_snow" in filtered_projects_df.columns:
+            filtered_projects_df = filtered_projects_df[
+                filtered_projects_df["approval_snow"]
+                .fillna("")
+                .astype(str) == filtro_approval_snow
+            ]
 
     st.caption(
         f"Mostrando {len(filtered_projects_df)} de {len(projects_df)} proyectos."

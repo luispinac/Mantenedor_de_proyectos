@@ -33,26 +33,37 @@ def execute_query(query, params=None):
 
 def get_projects():
     query = """
+        WITH budget_2026 AS (
+            SELECT
+                proyecto,
+                SUM(COALESCE(budget, 0)) AS budget_2026
+            FROM dbo.budget
+            WHERE anio = 2026
+            GROUP BY proyecto
+        )
         SELECT
-            proyecto,
-            sap,
-            nombre_proyecto,
-            activo,
-            categoria,
-            departamento,
-            tipo,
-            gerente,
-            sponsor,
-            anio,
-            nombre_abreviado,
-            monto_total,
-            status_actual,
-            etapa_actual,
-            incluido_en_ultimo_estimado,
-            estimados_activo,
-            in_year_budget
-        FROM dbo.projects
-        ORDER BY proyecto;
+            p.proyecto,
+            p.sap,
+            p.nombre_proyecto,
+            p.activo,
+            p.categoria,
+            p.departamento,
+            p.tipo,
+            p.gerente,
+            p.sponsor,
+            p.anio,
+            p.nombre_abreviado,
+            p.monto_total,
+            p.status_actual,
+            p.etapa_actual,
+            p.incluido_en_ultimo_estimado,
+            p.estimados_activo,
+            p.in_year_budget,
+            COALESCE(b.budget_2026, 0) AS budget_2026
+        FROM dbo.projects p
+        LEFT JOIN budget_2026 b
+            ON b.proyecto = p.proyecto
+        ORDER BY p.proyecto;
     """
     return read_df(query)
 
